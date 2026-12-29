@@ -365,7 +365,7 @@
 <body>
   <div class="wrap">
     <div class="card top">
-      <div class="brand">Beat<span>Forge</span> <span style="font-size:0.78rem;color:var(--muted);font-weight:500;">Piano Roll Touch • Camadas v2.0.0</span></div>
+      <div class="brand">Beat<span>Forge</span> <span style="font-size:0.78rem;color:var(--muted);font-weight:500;">Piano Roll Touch • Camadas v2.0.1</span></div>
       <div class="row">
         <input id="songName" type="text" value="Música exemplo" maxlength="80" style="width:185px" aria-label="Nome da música" />
         <label class="hint">BPM <input id="bpm" type="number" value="113" min="60" max="200" style="width:68px" /></label>
@@ -592,7 +592,8 @@
     function getSongEndBeats() {
       let maxEnd = 16;
       for (const n of notes) {
-        if (n.start + n.duration > maxEnd) maxEnd = n.start + n.duration;
+        const end = Number(n.start) + Number(n.duration);
+        if (Number.isFinite(end) && end > maxEnd) maxEnd = end;
       }
       return Math.ceil(maxEnd / 4) * 4;
     }
@@ -1013,48 +1014,54 @@
 
     function triggerNoteOnCtx(ctx, dest, note, time, secPerBeat) {
       const inst = getInstrument(note.instrument);
-      const durSec = Math.max(0.05, note.duration * secPerBeat);
+      const startTime = Math.max(0, Number(time) || 0);
+      const durSec = Math.max(0.05, (Number(note.duration) || 0.25) * secPerBeat);
 
       if (inst.drum === "kick") {
         const osc = ctx.createOscillator(), g = ctx.createGain();
         osc.type = "sine";
-        osc.frequency.setValueAtTime(145, time);
-        osc.frequency.exponentialRampToValueAtTime(36, time + 0.16);
-        g.gain.setValueAtTime(inst.gain, time);
-        g.gain.exponentialRampToValueAtTime(0.001, time + 0.22);
-        osc.connect(g).connect(dest); osc.start(time); osc.stop(time + 0.23);
+        osc.frequency.setValueAtTime(145, startTime);
+        osc.frequency.exponentialRampToValueAtTime(36, startTime + 0.16);
+        g.gain.setValueAtTime(inst.gain, startTime);
+        g.gain.exponentialRampToValueAtTime(0.001, startTime + 0.22);
+        osc.connect(g).connect(dest);
+        osc.start(startTime);
+        try { osc.stop(startTime + 0.23); } catch {}
         return;
       }
       if (inst.drum === "snare" || inst.drum === "hat") {
-        const len = Math.floor(ctx.sampleRate * (inst.drum === "hat" ? 0.05 : 0.14));
+        const len = Math.max(1, Math.floor(ctx.sampleRate * (inst.drum === "hat" ? 0.05 : 0.14)));
         const buf = ctx.createBuffer(1, len, ctx.sampleRate);
         const ch = buf.getChannelData(0);
         for (let i = 0; i < len; i++) ch[i] = (Math.random() * 2 - 1) * (1 - i / len);
         const src = ctx.createBufferSource(); src.buffer = buf;
         const g = ctx.createGain();
-        g.gain.setValueAtTime(inst.gain, time);
-        g.gain.exponentialRampToValueAtTime(0.001, time + (inst.drum === "hat" ? 0.05 : 0.14));
+        g.gain.setValueAtTime(inst.gain, startTime);
+        g.gain.exponentialRampToValueAtTime(0.001, startTime + (inst.drum === "hat" ? 0.05 : 0.14));
         if (inst.drum === "hat") {
           const hp = ctx.createBiquadFilter(); hp.type = "highpass"; hp.frequency.value = 6500;
           src.connect(hp).connect(g).connect(dest);
         } else src.connect(g).connect(dest);
-        src.start(time);
+        src.start(startTime);
         return;
       }
 
       const osc = ctx.createOscillator(), g = ctx.createGain();
       osc.type = inst.type || "sawtooth";
-      osc.frequency.setValueAtTime(midiToFreq(note.midi + (inst.octaveShift || 0) * 12), time);
+      const midi = Math.min(108, Math.max(24, Number(note.midi) || 60));
+      osc.frequency.setValueAtTime(midiToFreq(midi + (inst.octaveShift || 0) * 12), startTime);
       const attack = inst.attack || 0.01;
       const release = inst.release || Math.min(0.25, durSec * 0.4);
-      g.gain.setValueAtTime(0.0001, time);
-      g.gain.linearRampToValueAtTime(inst.gain, time + attack);
-      g.gain.exponentialRampToValueAtTime(0.0001, time + Math.max(attack + 0.02, durSec + release));
+      const stopTime = startTime + durSec + release + 0.03;
+      g.gain.setValueAtTime(0.0001, startTime);
+      g.gain.linearRampToValueAtTime(inst.gain, startTime + attack);
+      g.gain.exponentialRampToValueAtTime(0.0001, Math.max(startTime + attack + 0.02, startTime + durSec + release));
       if (inst.filter) {
-        const flt = ctx.createBiquadFilter(); flt.type = "lowpass"; flt.frequency.setValueAtTime(inst.filter, time);
+        const flt = ctx.createBiquadFilter(); flt.type = "lowpass"; flt.frequency.setValueAtTime(inst.filter, startTime);
         osc.connect(flt).connect(g).connect(dest);
       } else osc.connect(g).connect(dest);
-      osc.start(time); osc.stop(time + durSec + release + 0.03);
+      osc.start(startTime);
+      try { osc.stop(stopTime); } catch {}
     }
 
     function updatePlayhead() {
@@ -1166,35 +1173,110 @@
       setTimeout(() => URL.revokeObjectURL(url), 4000);
     }
 
+    function encodeWavPcm16(samples, sr) {
+      let peak = 0;
+      for (let i = 0; i < samples.length; i++) {
+        const abs = Math.abs(samples[i]);
+        if (abs > peak) peak = abs;
+      }
+      const gain = peak > 0.98 ? 0.98 / peak : 1;
+
+      const wavBuf = new ArrayBuffer(44 + samples.length * 2);
+      const view = new DataView(wavBuf);
+      const writeStr = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
+      writeStr(0, "RIFF");
+      view.setUint32(4, 36 + samples.length * 2, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, sr, true);
+      view.setUint32(28, sr * 2, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, "data");
+      view.setUint32(40, samples.length * 2, true);
+      let off = 44;
+      for (let i = 0; i < samples.length; i++) {
+        const v = Math.max(-1, Math.min(1, samples[i] * gain));
+        view.setInt16(off, v < 0 ? v * 0x8000 : v * 0x7fff, true);
+        off += 2;
+      }
+      return new Blob([wavBuf], { type: "audio/wav" });
+    }
+
+    async function renderOfflineRange(songNotes, secPerBeat, sr, startSec, endSec) {
+      const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if (!OfflineCtx) throw new Error("OfflineAudioContext não suportado neste navegador.");
+      const length = Math.max(1, Math.ceil((endSec - startSec) * sr));
+      const offCtx = new OfflineCtx(1, length, sr);
+      const comp = offCtx.createDynamicsCompressor();
+      comp.threshold.value = -14;
+      comp.ratio.value = 4;
+      comp.connect(offCtx.destination);
+
+      for (const n of songNotes) {
+        const nStart = (Number(n.start) || 0) * secPerBeat;
+        const nDur = Math.max(0.05, (Number(n.duration) || 0.25) * secPerBeat);
+        const nEnd = nStart + nDur + 0.6;
+        if (nEnd < startSec || nStart > endSec) continue;
+        triggerNoteOnCtx(offCtx, comp, n, nStart - startSec, secPerBeat);
+      }
+      const rendered = await offCtx.startRendering();
+      return rendered.getChannelData(0);
+    }
+
     async function exportWav() {
       if (isExporting) return;
-      isExporting = true; exportWavBtn.disabled = true;
-      setStatus("Gerando WAV...");
+      const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+      if (!OfflineCtx) {
+        setStatus("Seu navegador não suporta exportação WAV offline.", true);
+        return;
+      }
+
+      isExporting = true;
+      exportWavBtn.disabled = true;
+      setStatus("Renderizando WAV...");
       try {
         const data = getSongData();
-        const sr = 44100, secPerBeat = 60 / data.bpm;
-        const totalSec = Math.max(8, getSongEndBeats()) * secPerBeat + 0.5;
-        const offCtx = new OfflineAudioContext(1, Math.ceil(sr * totalSec), sr);
-        for (const n of data.notes) triggerNoteOnCtx(offCtx, offCtx.destination, n, n.start * secPerBeat, secPerBeat);
-        const samples = (await offCtx.startRendering()).getChannelData(0);
-        const wavBuf = new ArrayBuffer(44 + samples.length * 2), view = new DataView(wavBuf);
-        const writeStr = (o, s) => { for (let i = 0; i < s.length; i++) view.setUint8(o + i, s.charCodeAt(i)); };
-        writeStr(0, "RIFF"); view.setUint32(4, 36 + samples.length * 2, true);
-        writeStr(8, "WAVE"); writeStr(12, "fmt "); view.setUint32(16, 16, true);
-        view.setUint16(20, 1, true); view.setUint16(22, 1, true);
-        view.setUint32(24, sr, true); view.setUint32(28, sr * 2, true);
-        view.setUint16(32, 2, true); view.setUint16(34, 16, true);
-        writeStr(36, "data"); view.setUint32(40, samples.length * 2, true);
-        let off = 44;
-        for (let i = 0; i < samples.length; i++) {
-          const v = Math.max(-1, Math.min(1, samples[i]));
-          view.setInt16(off, v < 0 ? v * 0x8000 : v * 0x7fff, true); off += 2;
+        const bpm = clampBpm(data.bpm);
+        const secPerBeat = 60 / bpm;
+        const totalSec = Math.max(8, getSongEndBeats()) * secPerBeat + 0.6;
+        const sr = totalSec > 120 ? 22050 : 44100;
+        const chunkSec = 30;
+
+        let combined;
+        if (totalSec <= chunkSec) {
+          combined = await renderOfflineRange(data.notes, secPerBeat, sr, 0, totalSec);
+        } else {
+          const chunks = [];
+          let totalLen = 0;
+          for (let t = 0; t < totalSec; t += chunkSec) {
+            const end = Math.min(totalSec, t + chunkSec);
+            setStatus(`Renderizando WAV... ${Math.round((end / totalSec) * 100)}%`);
+            const part = await renderOfflineRange(data.notes, secPerBeat, sr, t, end);
+            chunks.push(part);
+            totalLen += part.length;
+          }
+          combined = new Float32Array(totalLen);
+          let cursor = 0;
+          for (const c of chunks) {
+            combined.set(c, cursor);
+            cursor += c.length;
+          }
         }
+
+        const blob = encodeWavPcm16(combined, sr);
         const slug = (data.name || "beat").toLowerCase().replace(/[^a-z0-9-_]+/gi, "_") || "beat";
-        downloadFile(new Blob([wavBuf], { type: "audio/wav" }), `${slug}.wav`);
-        setStatus(`WAV exportado: ${slug}.wav`);
-      } catch (e) { setStatus("Erro no WAV: " + e.message, true); }
-      finally { isExporting = false; exportWavBtn.disabled = false; }
+        downloadFile(blob, `${slug}.wav`);
+        setStatus(`WAV exportado: ${slug}.wav (${sr} Hz)`);
+      } catch (e) {
+        setStatus("Erro no WAV: " + (e && e.message ? e.message : String(e)), true);
+      } finally {
+        isExporting = false;
+        exportWavBtn.disabled = false;
+      }
     }
 
     contextMenuEl.addEventListener("click", e => {
@@ -1386,7 +1468,7 @@
       const activeCount = notes.filter(n => n.instrument === activeInstrument).length;
       const lockedCount = lockedLayers.size;
 
-      infoModalTitleEl.textContent = "❓ Guia Completo do BeatForge (v2.0.0)";
+      infoModalTitleEl.textContent = "❓ Guia Completo do BeatForge (v2.0.1)";
       infoModalBodyEl.innerHTML =
         '<div class="modal-grid" style="margin-bottom:0.8rem">' +
           '<div class="modal-box">' +
