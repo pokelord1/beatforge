@@ -966,7 +966,6 @@
     }
 
     function seedDemoSong() {
-      // Base inspirada em "Never Gonna Give You Up" (Abm/Fm/Db/Eb transposto para o piano roll)
       const add = (instrument, midi, start, duration) => {
         notes.push({ id: nextNoteId++, instrument, midi, start, duration });
       };
@@ -984,7 +983,6 @@
         add("snare", 48, o + 5, 0.5); add("snare", 48, o + 7, 0.5);
         for (let h = 0; h < 8; h += 0.5) add("hat", 60, o + h, 0.25);
       }
-      // Refrão ("Never gonna give you up...")
       add("saw", 63, 0, 0.75); add("saw", 65, 0.75, 0.75); add("saw", 58, 1.5, 0.5); add("saw", 65, 2, 0.75); add("saw", 67, 2.75, 0.75);
       add("saw", 70, 4, 0.5); add("saw", 68, 4.5, 0.5); add("saw", 67, 5, 0.5); add("saw", 65, 5.5, 0.5);
       add("saw", 63, 6, 0.75); add("saw", 65, 6.75, 0.75); add("saw", 58, 7.5, 1.5);
@@ -1124,8 +1122,22 @@
     }
 
     function decodeSongParam(raw) {
-      const bin = atob(decodeURIComponent(raw));
+      const clean = decodeURIComponent(raw).replace(/\s+/g, "");
+      const bin = atob(clean);
       return JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, ch => ch.charCodeAt(0))));
+    }
+
+    function parseImportPayload(raw) {
+      const text = raw.trim();
+      if (!text) throw new Error("A caixa está vazia. Cole um JSON ou um link #song=...");
+
+      const hashMatch = text.match(/[#&?]song=([^&\s]+)/);
+      if (hashMatch) return decodeSongParam(hashMatch[1]);
+
+      const directMatch = text.match(/^song=([^&\s]+)/);
+      if (directMatch) return decodeSongParam(directMatch[1]);
+
+      return JSON.parse(text);
     }
 
     function tryLoadFromHash() {
@@ -1142,11 +1154,16 @@
     }
 
     function downloadFile(content, filename, type) {
-      const blob = new Blob([content], { type });
+      const blob = content instanceof Blob ? content : new Blob([content], { type });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      a.href = url; a.download = filename; a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1200);
+      a.href = url;
+      a.download = filename;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
     }
 
     async function exportWav() {
@@ -1174,7 +1191,7 @@
           view.setInt16(off, v < 0 ? v * 0x8000 : v * 0x7fff, true); off += 2;
         }
         const slug = (data.name || "beat").toLowerCase().replace(/[^a-z0-9-_]+/gi, "_") || "beat";
-        downloadFile(wavBuf, `${slug}.wav`, "audio/wav");
+        downloadFile(new Blob([wavBuf], { type: "audio/wav" }), `${slug}.wav`);
         setStatus(`WAV exportado: ${slug}.wav`);
       } catch (e) { setStatus("Erro no WAV: " + e.message, true); }
       finally { isExporting = false; exportWavBtn.disabled = false; }
@@ -1316,24 +1333,38 @@
       try { await navigator.clipboard.writeText(link); setStatus("Link copiado!"); } catch { setStatus("Link gerado na caixa abaixo."); }
     });
     document.getElementById("exportJsonBtn").addEventListener("click", () => {
-      const d = getSongData(), slug = (d.name || "beat").toLowerCase().replace(/[^a-z0-9-_]+/gi, "_") || "beat";
-      downloadFile(JSON.stringify(d, null, 2), `${slug}.json`, "application/json");
+      try {
+        const d = getSongData();
+        const json = JSON.stringify(d, null, 2);
+        if (!json || json.length < 2) throw new Error("JSON vazio.");
+        const slug = (d.name || "beat").toLowerCase().replace(/[^a-z0-9-_]+/gi, "_") || "beat";
+        downloadFile(new Blob([json], { type: "application/json;charset=utf-8" }), `${slug}.json`);
+        setStatus(`JSON exportado: ${slug}.json (${d.notes.length} notas).`);
+      } catch (e) {
+        setStatus("Erro ao exportar JSON: " + e.message, true);
+      }
     });
     exportWavBtn.addEventListener("click", exportWav);
 
     document.getElementById("importTextBtn").addEventListener("click", () => {
       try {
-        const raw = codeBox.value.trim(), m = raw.match(/song=([^&]+)/);
-        stopPlay(false); applySongData(m ? decodeSongParam(m[1]) : JSON.parse(raw)); setStatus("Importado com sucesso!");
-      } catch (e) { setStatus("Erro: " + e.message, true); }
+        const parsed = parseImportPayload(codeBox.value);
+        stopPlay(false);
+        applySongData(parsed);
+        setStatus(`Importado com sucesso: "${songNameEl.value}" (${notes.length} notas)!`);
+      } catch (e) { setStatus("Erro ao importar texto/link: " + e.message, true); }
     });
 
     document.getElementById("fileInput").addEventListener("change", async e => {
       const f = e.target.files?.[0]; if (!f) return;
       try {
-        const txt = await f.text(); codeBox.value = txt; stopPlay(false); applySongData(JSON.parse(txt));
-        setStatus(`Arquivo "${f.name}" importado!`);
-      } catch (err) { setStatus("Erro: " + err.message, true); }
+        const txt = await f.text();
+        codeBox.value = txt;
+        const parsed = parseImportPayload(txt);
+        stopPlay(false);
+        applySongData(parsed);
+        setStatus(`Arquivo "${f.name}" importado (${notes.length} notas)!`);
+      } catch (err) { setStatus("Erro ao importar arquivo: " + err.message, true); }
       e.target.value = "";
     });
 
@@ -1355,7 +1386,7 @@
       const activeCount = notes.filter(n => n.instrument === activeInstrument).length;
       const lockedCount = lockedLayers.size;
 
-      infoModalTitleEl.textContent = "❓ Guia Completo do BeatForge (v1.9)";
+      infoModalTitleEl.textContent = "❓ Guia Completo do BeatForge (v2.0.0)";
       infoModalBodyEl.innerHTML =
         '<div class="modal-grid" style="margin-bottom:0.8rem">' +
           '<div class="modal-box">' +
